@@ -26,6 +26,8 @@ const AUX_ADDONS: [u64; 3] = [3367, 3368, 3962];
 /// `OverlayInjectionMethod_None`.
 const OVERLAY_NONE: u64 = 1;
 const HWSCORE: &str = "C:/ProgramData/Ubisoft/Ubisoft Game Launcher/cache//statistics/hwscore";
+/// Legacy `uplay_r1` titles reject empty `GetPasswordUtf8` strings; `GetCredentials` caps password at 64 B.
+const PASSWORD: &str = "placeholder";
 
 pub struct Config {
     pub product: u32,
@@ -72,15 +74,28 @@ impl Config {
             .and_then(|a| a.iter().find(|p| p.get("id").and_then(|i| i.as_u64()) == Some(product as u64)))
             .map(|p| s(p, "cdKey"))
             .unwrap_or_default();
+        let user_id = s(&account, "userId");
+        let raw_user = s(&account, "username");
+        let raw_name = s(&account, "nameOnPlatform");
+        let username = [raw_user.as_str(), raw_name.as_str(), user_id.as_str(), "Player"]
+            .into_iter().find(|v| !v.is_empty()).unwrap().to_string();
+        let name_on_platform = if raw_name.is_empty() { username.clone() } else { raw_name };
+        let raw_email = s(&account, "email");
+        let email = if raw_email.is_empty() {
+            let local = if user_id.is_empty() { username.as_str() } else { user_id.as_str() };
+            format!("{local}@ubisoft.invalid")
+        } else {
+            raw_email
+        };
         let c = Config {
             product,
             exe: s(&j, "exe"),
             args: s(&j, "args"),
             workdir: s(&j, "workdir"),
-            user_id: s(&account, "userId"),
-            username: s(&account, "username"),
-            name_on_platform: s(&account, "nameOnPlatform"),
-            email: s(&account, "email"),
+            user_id,
+            username,
+            name_on_platform,
+            email,
             country: s(&account, "country"),
             ticket: s(&j, "ticket"),
             owned,
@@ -160,7 +175,7 @@ impl Config {
             .text(2, &self.username)
             .text(3, &self.name_on_platform)
             .text(4, &self.email)
-            .text(5, "")
+            .text(5, PASSWORD)
             .text(6, &self.country);
         let mut body = Msg::new().uint(1, 1).msg(2, account).uint(3, 1).uint(4, self.product as u64);
         for id in &self.owned {
@@ -194,9 +209,8 @@ impl Config {
         Msg::new().msg(1, body.bytes(23, b"")).0
     }
 
-    /// `Rsp.userRsp.getCredentialsRsp`: the account without its password, which DroidDeck never holds.
     pub fn credentials(&self, request_id: u64) -> Vec<u8> {
-        let rsp = Msg::new().uint(1, request_id).text(2, &self.username).text(3, "").text(4, &self.user_id).text(5, &self.email);
+        let rsp = Msg::new().uint(1, request_id).text(2, &self.username).text(3, PASSWORD).text(4, &self.user_id).text(5, &self.email);
         Msg::new().msg(8, Msg::new().msg(1, rsp)).0
     }
 
@@ -462,7 +476,7 @@ mod tests {
         assert_eq!(pb::sub(&saves, 1), Some(&b"Z:/saves/u1/109/"[..]));
         let account = pb::fields(pb::sub(&init, 2).unwrap()).unwrap();
         assert_eq!(pb::sub(&account, 1), Some(&b"u1"[..]));
-        assert_eq!(pb::sub(&account, 5), Some(&b""[..]));
+        assert_eq!(pb::sub(&account, 5), Some(PASSWORD.as_bytes()));
         let install = pb::fields(pb::sub(&init, 14).unwrap()).unwrap();
         assert_eq!(pb::num(&install, 1), Some(1));
         let chunks = pb::fields(pb::sub(&install, 2).unwrap()).unwrap();
@@ -575,12 +589,29 @@ mod tests {
     }
 
     #[test]
-    fn credentials_name_the_account_without_a_password() {
+    fn credentials_name_the_account_with_a_placeholder_password() {
+        assert!(!PASSWORD.is_empty() && PASSWORD.len() < 64);
         let rsp = config().credentials(7);
         let user = pb::fields(pb::sub(&pb::fields(&rsp).unwrap(), 8).unwrap()).unwrap();
         let get = pb::fields(pb::sub(&user, 1).unwrap()).unwrap();
         assert_eq!(pb::num(&get, 1), Some(7));
         assert_eq!((pb::sub(&get, 2), pb::sub(&get, 3), pb::sub(&get, 4), pb::sub(&get, 5)),
-                   (Some(&b"name"[..]), Some(&b""[..]), Some(&b"u1"[..]), Some(&b"e@x"[..])));
+                   (Some(&b"name"[..]), Some(PASSWORD.as_bytes()), Some(&b"u1"[..]), Some(&b"e@x"[..])));
+    }
+
+    #[test]
+    fn missing_account_fields_receive_non_empty_fallbacks() {
+        let partial = Config::parse(r#"{"productId":273,"exe":"AC4BFSP.exe","ticket":"T",
+            "account":{"userId":"u1","nameOnPlatform":"Pirate"}}"#).unwrap();
+        assert_eq!(partial.user_id, "u1");
+        assert_eq!(partial.username, "Pirate");
+        assert_eq!(partial.name_on_platform, "Pirate");
+        assert_eq!(partial.email, "u1@ubisoft.invalid");
+
+        let bare = Config::parse(r#"{"productId":273,"exe":"AC4BFSP.exe","ticket":"T"}"#).unwrap();
+        assert_eq!(bare.user_id, "");
+        assert_eq!(bare.username, "Player");
+        assert_eq!(bare.name_on_platform, "Player");
+        assert_eq!(bare.email, "Player@ubisoft.invalid");
     }
 }
